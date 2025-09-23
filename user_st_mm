@@ -1,0 +1,273 @@
+import pandas as pd
+import re
+from collections import defaultdict
+
+def process_user_stories(file_path):
+    # Read the Excel file
+    df = pd.read_excel(file_path, sheet_name='Local Requirements (Wave 1)')
+    
+    # Clean the column names
+    df.columns = [str(col).strip() for col in df.columns]
+    
+    # Identify the actual column names (they seem to be in the first row of data)
+    # Based on the structure, the actual headers might be in row 1
+    if 'Unnamed: 0' in df.columns or pd.isna(df.iloc[0, 0]):
+        # Use the first row as headers if the current headers are empty
+        df.columns = df.iloc[0]
+        df = df[1:].reset_index(drop=True)
+    
+    # Clean the column names again
+    df.columns = [str(col).strip() for col in df.columns]
+    
+    # Map the columns based on the content structure
+    column_mapping = {}
+    for idx, col in enumerate(df.columns):
+        col_str = str(col).lower()
+        if 'business process' in col_str or 'wfm' in col_str:
+            column_mapping['business_process'] = col
+        elif 'persona' in col_str:
+            column_mapping['persona'] = col
+        elif 'i want' in col_str or 'want to' in col_str:
+            column_mapping['i_want'] = col
+        elif 'so that' in col_str:
+            column_mapping['so_that'] = col
+        elif 'site' in col_str:
+            column_mapping['site'] = col
+        elif idx == 0 and 'business process' in str(df.iloc[0, idx]).lower():
+            column_mapping['business_process'] = col
+    
+    # If automatic mapping fails, use positional mapping based on the sample
+    if not column_mapping:
+        column_mapping = {
+            'business_process': df.columns[0],
+            'persona': df.columns[1],
+            'i_want': df.columns[2],
+            'so_that': df.columns[3],
+            'site': df.columns[4]
+        }
+    
+    # Extract the relevant columns
+    stories_df = df[[
+        column_mapping['business_process'],
+        column_mapping['persona'],
+        column_mapping['i_want'],
+        column_mapping['so_that'],
+        column_mapping['site']
+    ]].copy()
+    
+    # Rename columns for consistency
+    stories_df.columns = ['Business_Process', 'Persona', 'I_Want_To', 'So_That', 'Site']
+    
+    # Clean the data
+    stories_df = stories_df.dropna(subset=['Business_Process', 'Persona', 'I_Want_To'])
+    stories_df = stories_df[stories_df['Business_Process'] != 'WFM Business Process']
+    
+    for col in stories_df.columns:
+        stories_df[col] = stories_df[col].astype(str).str.strip()
+    
+    # Group and consolidate similar stories
+    consolidated_stories = []
+    
+    # Create a grouping key based on business process and the core intent
+    def create_group_key(business_process, i_want_to, so_that):
+        # Extract key phrases for grouping
+        key_phrases = []
+        
+        # Common patterns to identify similar stories
+        patterns = [
+            r'alternate day off.*holiday',
+            r'not be able to swap shifts',
+            r'view a list of employees',
+            r'connect to.*data',
+            r'see different colors',
+            r'configure.*holiday',
+            r'configure.*seniority',
+            r'see a clear summary.*break',
+            r'see a popup warning',
+            r'be presented at clock in',
+            r'configure.*callback',
+            r'enter my time.*automatically deducted',
+            r'schedule employees.*not have exceptions',
+            r'receive.*pay.*holiday',
+            r'have.*exception flagged',
+            r'configure.*pay code',
+            r'view.*probationary period'
+        ]
+        
+        text = f"{i_want_to} {so_that}".lower()
+        
+        for pattern in patterns:
+            if re.search(pattern, text):
+                return f"{business_process}::{pattern}"
+        
+        # If no pattern matches, use a combination of business process and first few words
+        words = i_want_to.lower().split()[:5]
+        return f"{business_process}::{' '.join(words)}"
+    
+    # Group stories
+    groups = defaultdict(list)
+    for idx, row in stories_df.iterrows():
+        key = create_group_key(row['Business_Process'], row['I_Want_To'], row['So_That'])
+        groups[key].append(row)
+    
+    # Create consolidated entries
+    for key, rows in groups.items():
+        if not rows:
+            continue
+            
+        # Use the first row as the base
+        base_row = rows[0]
+        
+        # Consolidate personas
+        personas = set()
+        for row in rows:
+            persona = row['Persona']
+            # Group similar personas
+            if 'Full Time' in persona and 'Hourly' in persona:
+                if 'Maintenance' in persona:
+                    personas.add('Full Time Hourly Maintenance')
+                elif 'Production' in persona:
+                    personas.add('Full Time Hourly Production')
+                elif 'Office' in persona:
+                    personas.add('Full Time Hourly Office')
+                elif 'Field' in persona:
+                    personas.add('Full Time Hourly Field')
+                else:
+                    personas.add('Full Time Hourly Employees')
+            elif 'Part Time' in persona and 'Hourly' in persona:
+                if 'Maintenance' in persona:
+                    personas.add('Part Time Hourly Maintenance')
+                elif 'Production' in persona:
+                    personas.add('Part Time Hourly Production')
+                elif 'Office' in persona:
+                    personas.add('Part Time Hourly Office')
+                else:
+                    personas.add('Part Time Hourly Employees')
+            elif 'Salaried' in persona:
+                if 'Eligible for Overtime' in persona:
+                    personas.add('Salaried Eligible for Overtime')
+                else:
+                    personas.add('Salaried Not Eligible for Overtime')
+            elif 'Developer' in persona:
+                personas.add('Developer')
+            elif 'Supervisor' in persona:
+                personas.add('Supervisor')
+            elif 'Human Resources' in persona:
+                personas.add('Human Resources')
+            else:
+                personas.add(persona)
+        
+        # Consolidate sites
+        all_sites = set()
+        for row in rows:
+            sites = str(row['Site']).split(',')
+            for site in sites:
+                site_clean = site.strip()
+                if site_clean and site_clean not in ['nan', 'None']:
+                    # Simplify site names
+                    if 'All -' in site_clean:
+                        all_sites.add(site_clean)
+                    elif 'US -' in site_clean or 'CA -' in site_clean:
+                        # Group by state/country
+                        state_match = re.search(r'(US|CA) - ([^,]+)', site_clean)
+                        if state_match:
+                            all_sites.add(f"{state_match.group(1)} - {state_match.group(2).split('-')[0].strip()}")
+                        else:
+                            all_sites.add(site_clean)
+                    else:
+                        all_sites.add(site_clean)
+        
+        # Create consolidated story text
+        i_want_consolidated = base_row['I_Want_To']
+        so_that_consolidated = base_row['So_That']
+        
+        # If multiple personas, create a summary
+        persona_summary = ', '.join(sorted(personas))
+        if len(personas) > 3:
+            # Group into categories
+            main_categories = []
+            if any('Full Time' in p for p in personas):
+                main_categories.append('Full Time Employees')
+            if any('Part Time' in p for p in personas):
+                main_categories.append('Part Time Employees')
+            if any('Salaried' in p for p in personas):
+                main_categories.append('Salaried Employees')
+            if 'Developer' in personas:
+                main_categories.append('Developer')
+            if 'Supervisor' in personas:
+                main_categories.append('Supervisor')
+            if 'Human Resources' in personas:
+                main_categories.append('Human Resources')
+            
+            persona_summary = ', '.join(main_categories) if main_categories else 'Multiple Personas'
+        
+        # Simplify site list if too long
+        site_summary = ', '.join(sorted(all_sites)[:5])  # Show first 5 sites
+        if len(all_sites) > 5:
+            site_summary += f" and {len(all_sites) - 5} more sites"
+        
+        consolidated_stories.append({
+            'Business_Process': base_row['Business_Process'],
+            'Persona_Group': persona_summary,
+            'Consolidated_User_Story': f"As {persona_summary.split(',')[0].lower() if ',' in persona_summary else persona_summary.lower()}, I want to {i_want_consolidated.lower().replace('i want to', '').replace('i want', '').strip()}, so that {so_that_consolidated}",
+            'Applicable_Sites': site_summary,
+            'Original_Count': len(rows)
+        })
+    
+    # Create final DataFrame
+    result_df = pd.DataFrame(consolidated_stories)
+    
+    # Sort by Business Process and Persona Group
+    result_df = result_df.sort_values(['Business_Process', 'Persona_Group'])
+    
+    return result_df
+
+def main():
+    # Replace with your actual file path
+    file_path = '2nd Persona site Koch Wave1 user story.xlsx'
+    
+    try:
+        # Process the user stories
+        consolidated_df = process_user_stories(file_path)
+        
+        # Save to CSV
+        output_file = 'consolidated_user_stories.csv'
+        consolidated_df.to_csv(output_file, index=False)
+        
+        print(f"Consolidated user stories saved to {output_file}")
+        print(f"Total consolidated stories: {len(consolidated_df)}")
+        
+        # Display sample
+        print("\nSample of consolidated stories:")
+        print(consolidated_df[['Business_Process', 'Persona_Group', 'Applicable_Sites']].head(10).to_string(index=False))
+        
+    except Exception as e:
+        print(f"Error processing file: {e}")
+        print("\nTrying alternative approach...")
+        
+        # Alternative approach: simple grouping by business process and persona
+        try:
+            df = pd.read_excel(file_path, sheet_name='Local Requirements (Wave 1)')
+            
+            # Simple grouping approach
+            simple_result = df.groupby(['WFM Business Process', 'Persona']).agg({
+                'I want to': 'first',
+                'so that': 'first',
+                'Site': lambda x: ', '.join(set(x.dropna().astype(str)))
+            }).reset_index()
+            
+            simple_result['Consolidated_Story'] = 'As ' + simple_result['Persona'] + ', I want to ' + \
+                simple_result['I want to'].str.lower().str.replace('i want to', '').str.replace('i want', '').str.strip() + \
+                ', so that ' + simple_result['so that']
+            
+            simple_output = simple_result[['WFM Business Process', 'Persona', 'Consolidated_Story', 'Site']]
+            simple_output.columns = ['Business_Process', 'Persona', 'Consolidated_User_Story', 'Applicable_Sites']
+            
+            simple_output.to_csv('simple_consolidated_stories.csv', index=False)
+            print("Simple consolidated stories saved to simple_consolidated_stories.csv")
+            
+        except Exception as e2:
+            print(f"Alternative approach also failed: {e2}")
+
+if __name__ == "__main__":
+    main()
